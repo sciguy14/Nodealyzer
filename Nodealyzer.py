@@ -7,7 +7,7 @@
 # License: GPL v3 (http://www.gnu.org/licenses/gpl.html)
 
 #Import needed libraries
-import ConfigParser, pyzmail, base64, datetime, time, os, re, pprint, subprocess, gzip, sys, shutil, glob, tempfile, urllib2
+import ConfigParser, pyzmail, base64, datetime, time, os, re, pprint, subprocess, gzip, sys, shutil, glob, tempfile, urllib2, signal
 
 #Know Script Directory so we can make absolute references
 script_dir = os.path.dirname(os.path.realpath(__file__))
@@ -491,8 +491,17 @@ def rsync():
 	html = "<p>\n"
 
         #Delete Old Log and Run RSync
+        #Optional time limit, so a very slow sync is reported (email + /fail ping) instead
+        #of being killed from outside along with this script. '--foreground' keeps rsync in
+        #our process group, so an outer kill still reaches it.
+        max_minutes = 0
+        if config.has_option('RSync', 'max_minutes'):
+                max_minutes = config.getint('RSync', 'max_minutes')
+        limiter = ''
+        if max_minutes > 0:
+                limiter = 'timeout --foreground -k 60 ' + str(max_minutes * 60) + ' '
         cmd = ('rm -f ' + script_dir + '/rsync.log; '
-               'rsync '
+               + limiter + 'rsync '
                '--progress '
                '--relative '
                '--archive '
@@ -535,6 +544,10 @@ def rsync():
                         omitted = len(err_lines) - RSYNC_ERR_MAX_LINES
                         err = '\n'.join(err_lines[:RSYNC_ERR_MAX_LINES] + err_lines[-1:]) + \
                               "\n[... " + str(omitted - 1) + " more error lines omitted ...]\n"
+                if max_minutes > 0 and p1.returncode in (124, 137):
+                        err = ("Stopped: the sync did not finish within " + str(max_minutes) + " minutes "
+                               "(max_minutes in config.ini). Files sent so far are kept, and the next run "
+                               "continues from there.\n" + err)
                 details = details + "rsync exited with code " + str(p1.returncode) + ":\n" + err
                 html = html + ("rsync exited with code " + str(p1.returncode) + ":<br />" + err).replace('\n','<br />')
                 all_success = False
@@ -860,8 +873,15 @@ def pingHealthcheck(suffix, message=''):
 	except Exception as e:
 		print "Healthcheck ping" + (suffix or '') + " failed: " + str(e)
 
+#cron's 'timeout' stops us with SIGTERM. Turn that into an exception, so the handler
+#below can ping /fail instead of the script disappearing silently.
+def handleTermination(signum, frame):
+	signal.signal(signal.SIGTERM, signal.SIG_IGN)  #timeout may signal us twice
+	raise RuntimeError('Nodealyzer was terminated before it finished (SIGTERM)')
+
 #Run the Main function when this python script is executed
 if __name__ == '__main__':
+	signal.signal(signal.SIGTERM, handleTermination)
 	try:
 		main()
 	except Exception:
