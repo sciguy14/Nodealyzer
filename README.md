@@ -202,7 +202,7 @@ SMS. Setup:
 
 1. Create a check with a cron schedule matching your crontab (e.g. `0 1 * * *`),
    the server's timezone, and a grace time longer than the cron `timeout`
-   (e.g. 2 hours for `timeout 3600`).
+   (e.g. 2 hours for `timeout 6900`).
 2. Copy its ping URL into `config.ini`:
 
 		[Monitoring]
@@ -210,6 +210,17 @@ SMS. Setup:
 
 Treat the ping URL as a secret: anyone who has it can mark your backups healthy.
 If the key is missing or empty, the pings are skipped.
+
+### Time limits
+
+Use two limits, the inner one shorter, both inside the monitor's grace time:
+
+* `max_minutes` in the `[RSync]` section (e.g. `90`) stops a slow sync. You still get the
+  email and a `/fail` ping, and the next run continues where this one stopped.
+* The cron `timeout` (e.g. `6900` seconds) is the backstop for everything else. If it
+  fires, Nodealyzer pings `/fail` but can't send the email:
+
+		0 1 * * * flock -n /tmp/nodealyzer.lock timeout -k 60 6900 /path/to/Nodealyzer.py > /path/to/last_run.log 2>&1
 
 
 TODO: Complete this documentation
