@@ -1,47 +1,76 @@
 Nodealyzer
 =============
-Info soon!
+A nightly backup script for a Linux web server. Each run:
+
+1. Dumps your MySQL databases to compressed files, keeps the newest ones, and saves long-term archives.
+2. Copies the folders you choose to another machine with rsync over SSH.
+3. Emails you a pass/fail report with the rsync log attached.
+
+It can also [repair the backup drive](#backup-drive-auto-recovery-on-the-receiver) and
+[alert you when a backup doesn't run](#dead-mans-switch-optional-recommended).
 
 Terminology
 =============
-* **Server** — the machine Nodealyzer runs on and backs up.
-* **Receiver** — the remote machine that receives and stores the backups (it has the backup drive attached).
+* **Server**: the machine Nodealyzer runs on and backs up.
+* **Receiver**: the remote machine that receives and stores the backups (it has the backup drive attached).
 
-Note: the config keys prefixed `backup_server_*` (fqdn, ssh port, username, remote directory) historically describe the **Receiver**, not the Server. They are kept under that name for backwards compatibility.
+Note: the config keys that start with `backup_server_` describe the **Receiver**, not the Server. The name is kept so existing config files still work.
 
-Getting Setup
-=============
-What you'll need
-----------------
-* stuff
+Getting Set Up
+==============
+You need Python 3.6 or newer (no pip packages), rsync, an SSH client and `mysqldump` on the
+Server, a Receiver you can reach over SSH, and an SMTP account to send the report.
 
-Prepare the Configuration File
-------------------------------
-* Rename "config_sample.ini" to "config.ini".
-* Rename "rsync_exclusions_sample.txt" to "rsync_exclusions.txt"
-* stuff
+1. Install
+----------
+	sudo apt-get install python3 rsync openssh-client mysql-client
+	git clone https://github.com/sciguy14/Nodealyzer.git
+	cd Nodealyzer
+	cp config_sample.ini config.ini
+	cp rsync_exclusions_sample.txt rsync_exclusions.txt
+	chmod 600 config.ini        # it holds passwords
 
-Install the Linux Prerequisites
--------------------------------
-sudo apt-get install logwatch
-sudo apt-get install rsync
+2. Configure
+------------
+Fill in `config.ini`; the comments explain each setting. A few things to know:
 
+* Database dumps are saved in `SQL_Backups/`, next to the script. Include the Nodealyzer folder in
+  `directories_to_backup`, or the dumps never leave the Server.
+* Set `num_databases` to the number of `[DB1]`, `[DB2]`... sections. Each database user only needs
+  `SELECT, LOCK TABLES, SHOW VIEW, TRIGGER` on its database.
+* With `smtp_mode` set to `tls` or `ssl`, the mail server must have a valid certificate that
+  matches `smtp_host`. Gmail needs an [app password](https://support.google.com/accounts/answer/185833).
+* The sync uses `--delete`: files you delete on the Server are also deleted from the backup on the next run.
+* `rsync_exclusions.txt` lists the paths to skip, one per line. It must exist, but it can be empty.
 
-Install the Python Prerequisites
---------------------------------
-* Install Python 2.7 if don't already have it installed: sudo apt-get install python2.7
-* Install Python PIP if you haven't already: sudo apt-get install python-dev python-pip
-* Install Mailer: sudo pip install pyzmail
+3. Connect to the Receiver
+--------------------------
+Nodealyzer logs in with an SSH key that has no passphrase, because cron can't type one. On the Server, as
+the user that will run Nodealyzer:
 
-Configure Rsync on the machine that will be receiving the backups (Backup Machine)
-----------------------------------------------------------------------------------
-* SSH into the Server that you are backing up
-* Run `ssh-keygen`
-* An ssh private key will be generated at `~/.ssh/id_rsa` and a public key will be generated at `~/.ssh/id_rsa.pub`
-* Use secure copy to send the public key to your Backup machine (The first two commands will ask for your backup machine password. The last command will not, because it can authenticate via the authorized public key that you just installed.)
-    * scp -P REMOTE_SSH_PORT_NUM ~/.ssh/id_rsa.pub USER@HOSTNAME.com:/home/REMOTE_USER/.ssh/uploaded_key.pub
-	* ssh -p REMOTE_SSH_PORT_NUM user@hostname.com "cat ~/.ssh/uploaded_key.pub >> ~/.ssh/authorized_keys"
-	* ssh -p REMOTE_SSH_PORT_NUM user@hostname.com "rm ~/.ssh/uploaded_key.pub"
+	ssh-keygen -t ed25519
+	ssh-copy-id -p PORT USER@RECEIVER
+	ssh -p PORT USER@RECEIVER       # check the fingerprint, then accept it
+
+Then set up the [locked-down receiver account](#locked-down-receiver-account-recommended), so that key can
+do nothing except back up.
+
+4. Test and schedule
+--------------------
+Run `python3 Nodealyzer.py` once by hand and check the email. Then add it to that user's crontab
+(`crontab -e`). See [Time limits](#time-limits) for what the numbers mean:
+
+	0 1 * * * flock -n /tmp/nodealyzer.lock timeout -k 60 6900 /usr/bin/python3 /path/to/Nodealyzer/Nodealyzer.py > /path/to/Nodealyzer/last_run.log 2>&1
+
+To restore a database: `gunzip < SQL_Backups/NAME/FILE.sql.gz | mysql -u USER -p NAME`
+
+Upgrading from the Python 2 Version
+===================================
+Your `config.ini` works unchanged, and `pyzmail` is no longer needed. Three things are different:
+
+* If your crontab names `python` or `python2`, change it to `/usr/bin/python3`.
+* Mail server certificates are now checked. If the report stops arriving, look for a certificate error in the run's output.
+* New dumps and logs can only be read by the user that runs Nodealyzer. Fix the old ones once with `chmod -R go-rwx SQL_Backups`.
 
 
 Backup Drive Auto-Recovery (on the Receiver)
@@ -218,23 +247,12 @@ Use two limits, the inner one shorter, both inside the monitor's grace time:
 * `max_minutes` in the `[RSync]` section (e.g. `90`) stops a slow sync. You still get the
   email and a `/fail` ping, and the next run continues where this one stopped.
 * The cron `timeout` (e.g. `6900` seconds) is the backstop for everything else. If it
-  fires, Nodealyzer pings `/fail` but can't send the email:
+  fires, Nodealyzer pings `/fail` but can't send the email.
 
-		0 1 * * * flock -n /tmp/nodealyzer.lock timeout -k 60 6900 /path/to/Nodealyzer.py > /path/to/last_run.log 2>&1
-
-
-TODO: Complete this documentation
-Git clone my repo
-make the program executable: chmod 755 Nodealyzer.py
-Setup a cron job
-#Daily Nodealyzer Run
-0 1 * * * /home/jeremy/Nodealyzer/Nodealyzer.py > /dev/null
+The crontab line in [Test and schedule](#4-test-and-schedule) uses both the lock and the backstop.
 
 
 License
 =======
 This work is licensed under the [GNU GPL v3](http://www.gnu.org/licenses/gpl.html).
 Please share improvements or remixes with the community, and attribute me (Jeremy Blum, <http://www.jeremyblum.com>) when reusing portions of my code.
-
-
-
