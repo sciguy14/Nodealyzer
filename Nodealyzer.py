@@ -642,7 +642,7 @@ def ensureRemoteDriveMounted():
 
         #Is it currently mounted?
         rc, out, err = _remote_ssh("mountpoint -q " + mountpoint + " && echo MOUNTED || echo UNMOUNTED")
-        if 'MOUNTED' in out:
+        if 'MOUNTED' in out.split():
                 details = "Backup drive is mounted at " + mountpoint + "."
                 html = html + "Backup drive is mounted at " + mountpoint + ".</p>\n"
                 return ['ok', details, html]
@@ -651,7 +651,7 @@ def ensureRemoteDriveMounted():
         details = details + "Backup drive is NOT mounted at " + mountpoint + ". Attempting to remount...\n"
         rc, out, err = _remote_ssh("sudo -n mount " + mountpoint)
         rc2, out2, err2 = _remote_ssh("mountpoint -q " + mountpoint + " && echo MOUNTED || echo UNMOUNTED")
-        if 'MOUNTED' in out2:
+        if 'MOUNTED' in out2.split():
                 details = details + "Successfully remounted the backup drive at " + mountpoint + "."
                 html = html + ("Backup drive was not mounted; it was successfully remounted at "
                         + mountpoint + " before the backup ran.</p>\n")
@@ -801,7 +801,7 @@ def _runRemoteDriveRepair(mountpoint, device, details, html):
         #Verify it came back mounted read-write.
         rc, mout, _  = _remote_ssh("mountpoint -q " + mountpoint + " && echo MOUNTED || echo UNMOUNTED")
         rc2, opts, _ = _remote_ssh("findmnt -n -o OPTIONS --target " + mountpoint)
-        if 'MOUNTED' not in mout:
+        if 'MOUNTED' not in mout.split():
                 details = details + "Repair completed but the drive is not mounted afterwards.\n"
                 return ['failed', details.strip('\n'), html + details.replace('\n', '<br />') + "</p>\n"]
         if 'ro' in opts.strip().split(','):
