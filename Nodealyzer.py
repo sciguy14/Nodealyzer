@@ -7,10 +7,10 @@
 # License: GPL v3 (http://www.gnu.org/licenses/gpl.html)
 
 #Import needed libraries
-import base64, configparser, datetime, glob, gzip, io, os, re, shutil, signal, smtplib, ssl, subprocess, sys, tempfile, time, urllib.request
+import base64, configparser, datetime, glob, gzip, io, os, re, shlex, shutil, signal, smtplib, ssl, subprocess, sys, tempfile, time, urllib.request
 from email.message import EmailMessage
 from email.utils import formataddr, make_msgid
-from html import unescape
+from html import escape, unescape
 
 #Cron often runs without a UTF-8 locale. Never let an odd filename crash the output.
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace', line_buffering=True)
@@ -20,6 +20,9 @@ os.umask(0o077)
 
 #Know Script Directory so we can make absolute references
 script_dir = os.path.dirname(os.path.realpath(__file__))
+
+#When this run started, so drive checks can stay inside max_minutes
+run_started = time.monotonic()
 
 #Read configuration file
 #(These options read existing files the way Python 2 did, so passwords may contain a '%'.)
@@ -33,6 +36,10 @@ SSH_OPTS = ('-o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 
 
 #Max rsync error lines included in the emailed report (the rest are counted, not shown).
 RSYNC_ERR_MAX_LINES = 40
+
+#Attachments above this size are compressed, and left out if they are still too big. After a
+#first full backup rsync.log can be tens of MB, and mail servers refuse messages that large.
+MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024
 
 #Main program execution
 def main():
@@ -196,6 +203,7 @@ def main():
                 if repair_outcome == 'healthy':
                         repair_outcome = 'not_needed'
                         repair_html = ""
+                is_btrfs = _backup_drive_is_btrfs()
 
                 #A repair attempt that went wrong part-way could leave the drive unmounted.
                 #Re-run the mount gate so we never rsync into the bare mount point.
@@ -229,6 +237,34 @@ def main():
                                 sys.stdout.write("Drive auto-repaired; retrying Remote Sync...")
                                 [success, details, html] = rsync()
 
+                #btrfs only: make sure what we just sent really reached the drive, and
+                #run the full check (scrub) when it is due.
+                check_ok = None
+                if is_btrfs and success and _autofix_enabled():
+                        sys.stdout.write("Checking what was written to the backup drive...")
+                        [check_outcome, check_details, check_html, resync] = postSyncBtrfsCheck()
+                        print(check_outcome)
+                        print(check_details)
+                        if check_outcome == 'repaired':
+                                if resync:
+                                        #The drive lost some of what we sent, so send it again.
+                                        sys.stdout.write("Drive auto-repaired; repeating Remote Sync...")
+                                        [success, details, html] = rsync()
+                                        flushed, why = _btrfsFlushed(_resolve_backup_drive()[0])
+                                        if success and not flushed:
+                                                check_outcome = 'failed'
+                                                check_html = check_html + "<p>The drive failed again after the repair: " + escape(why) + "</p>\n"
+                                                print("The drive failed again after the repair: " + why)
+                        check_ok = check_outcome in ('healthy', 'repaired')
+                        if resync and not check_ok:
+                                success = False  #what we just sent may not be on the drive
+                        #Keep a pre-flight problem visible even if this check passed.
+                        if check_outcome != 'healthy' and repair_outcome in ('not_needed', 'not_applicable', 'repaired'):
+                                repair_outcome = check_outcome
+                                repair_html = (repair_html or "") + check_html
+                        else:
+                                email_body = email_body + check_html
+
                 if success:
                         print("Success!")
                         if repair_outcome == 'repaired':
@@ -250,13 +286,19 @@ def main():
                 print(details)
                 email_body = email_body + html
 
+                if check_ok is not None:
+                        status_reports = status_reports + "\t<tr align='right'><td>Backup Drive Check:</td>" + (PASS_STYLED if check_ok else FAIL_STYLED) + "</tr>\n"
+
                 #Report on any backup-drive auto-repair that took place.
                 if repair_outcome in ('not_needed', 'not_applicable'):
                         status_reports = status_reports + "\t<tr align='right'><td>Backup Drive Repair:</td>" + NA_STYLED + "</tr>\n"
                 elif repair_outcome == 'repaired':
                         status_reports = status_reports + "\t<tr align='right'><td>Backup Drive Repair:</td>" + REPAIR_STYLED + "</tr>\n"
-                else:  #permission_denied / skipped_unsafe / failed (rsync already marked Fail above)
+                else:  #permission_denied / skipped_unsafe / failed
                         status_reports = status_reports + "\t<tr align='right'><td>Backup Drive Repair:</td>" + FAIL_STYLED + "</tr>\n"
+                        #A drive that needs attention must not look like a clean run, even if the sync worked.
+                        if repair_outcome != 'permission_denied':
+                                all_good = False
                 if repair_html:
                         email_body = email_body + "<h3 style='margin:5px;'>Backup Drive Repair</h3>\n" + repair_html
         print("")
@@ -576,13 +618,19 @@ def rsync():
 #Returns (returncode, stdout, stderr). Privileged commands should be passed with
 #a leading 'sudo -n ' so a missing NOPASSWD rule fails fast (non-interactively)
 #instead of hanging a cron job waiting for a password.
-def _remote_ssh(command):
+#With a timeout (seconds), a command that takes longer returns code 124.
+def _remote_ssh(command, timeout=None):
         b_user = config.get('RSync','backup_server_username')
         b_port = config.get('RSync','backup_server_ssh_port')
         b_fqdn = config.get('RSync','backup_server_fqdn')
         cmd = ['ssh', '-l', b_user, '-p', str(b_port)] + SSH_OPTS.split() + [b_fqdn, command]
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        out, err = p.communicate()
+        try:
+                out, err = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+                p.kill()
+                p.communicate()
+                return (124, '', 'timed out')
         return (p.returncode, out.decode('utf-8', 'replace'), err.decode('utf-8', 'replace'))
 
 #Whether the filesystem auto-recovery feature is enabled (defaults ON if the
@@ -663,7 +711,8 @@ def ensureRemoteDriveMounted():
                        "Follow the README instructions for enabling passwordless sudo for disk-recovery commands "
                        "on the receiving machine.")
         else:
-                why = "The mount command failed: " + (err.strip() or out.strip() or "unknown error") + "."
+                #With 'nofail' in fstab, mount says nothing when the drive is missing.
+                why = "The mount command failed: " + (err.strip() or out.strip() or "the Receiver can't find the drive") + "."
         details = details + why
         html = html + ("<b>&#9888; BACKUP SKIPPED</b> &mdash; the backup drive was NOT mounted on the Receiver "
                 "and could not be remounted automatically. The sync was deliberately skipped to avoid writing "
@@ -686,6 +735,9 @@ def repairRemoteBackupDrive(failure_text):
         if not _autofix_enabled():
                 msg = "Filesystem auto-repair is disabled in the config (autofix_filesystem)."
                 return ['not_applicable', msg, html + msg + "</p>\n"]
+
+        if _backup_drive_is_btrfs():
+                return repairBtrfsAfterFailedSync(failure_text)
 
         #Guardrail: never auto-fix suspected failing hardware or a full disk.
         if 'Input/output error' in failure_text or 'No space left on device' in failure_text:
@@ -733,6 +785,9 @@ def preflightRemoteDriveHealth():
                 msg = ("Could not resolve an /etc/fstab-managed device for the configured backup directory; "
                        "skipping the filesystem health check.")
                 return ['not_applicable', msg, html + msg + "</p>\n"]
+
+        if _backup_drive_is_btrfs():
+                return preflightBtrfsHealth(mountpoint)
 
         rc, out, err = _remote_ssh("sudo -n dumpe2fs -h " + device + " 2>/dev/null")
         if _is_sudo_permission_error(rc, err):
@@ -814,6 +869,277 @@ def _runRemoteDriveRepair(mountpoint, device, details, html):
                 "<code>mount</code> on " + device + " (" + mountpoint + "). Drive remounted read-write.</p>\n")
         return ['repaired', details.strip('\n'), html]
 
+#BTRFS -------------------------------------
+#btrfs keeps a checksum of every block, so damaged data is reported instead of being
+#read back as if it were good. On a single drive it can repair its own metadata (which
+#is stored twice), but not file contents. We still have the originals on this Server,
+#so damaged files are simply sent again.
+#'btrfs check --repair' is never used: its authors warn that it can make things worse.
+
+#Is the backup drive btrfs, according to the Receiver's /etc/fstab? An older
+#nodealyzer-gate refuses the question; the drive is then handled as ext4, as before.
+_fstype_cache = None
+def _backup_drive_is_btrfs():
+        global _fstype_cache
+        if _fstype_cache is None:
+                rc, out, _ = _remote_ssh("findmnt --fstab -n -o FSTYPE --target " + config.get('RSync','backup_server_remote_directory'))
+                if rc != 0:
+                        return False
+                _fstype_cache = out.strip()
+        return _fstype_cache == 'btrfs'
+
+#Seconds left of max_minutes for a drive check, or None if there is no limit.
+def _checkTimeLeft():
+        max_minutes = 0
+        if config.has_option('RSync', 'max_minutes'):
+                max_minutes = config.getint('RSync', 'max_minutes')
+        if max_minutes <= 0:
+                return None
+        return max(60, max_minutes * 60 - (time.monotonic() - run_started))
+
+#Turn plain text into the [outcome, details, html] result used by the drive functions.
+def _btrfsResult(outcome, details):
+        details = details.strip('\n')
+        return [outcome, details, "<p>" + escape(details).replace('\n', '<br />') + "</p>\n"]
+
+#Read the drive's error counters. They survive reboots until they are reset.
+#Returns (counters, why): counters is None if they could not be read, else a
+#dictionary with only the ones that are not zero.
+def _btrfsErrorCounters(mountpoint):
+        rc, out, err = _remote_ssh("sudo -n btrfs device stats " + mountpoint)
+        found = re.findall(r'^\[[^\]]*\]\.(\w+)\s+(\d+)\s*$', out, re.MULTILINE)
+        if not found:
+                if _is_sudo_permission_error(rc, err):
+                        return (None, "we don't have permission to run btrfs on the Receiver. See the README instructions for passwordless sudo.")
+                return (None, err.strip() or out.strip() or "exit " + str(rc))
+        counters = {}
+        for name, value in found:
+                if int(value):
+                        counters[name] = counters.get(name, 0) + int(value)
+        return (counters, ', '.join(name + '=' + str(value) for name, value in sorted(counters.items())))
+
+def _btrfsIsReadOnly(mountpoint):
+        rc, opts, _ = _remote_ssh("findmnt -n -o OPTIONS --target " + mountpoint)
+        return 'ro' in opts.strip().split(',')
+
+#Has everything we sent reached the drive? rsync succeeds once the Receiver has the data
+#in memory, so a drive that fails after that would go unnoticed. Returns (ok, why).
+def _btrfsFlushed(mountpoint):
+        rc, out, err = _remote_ssh("sync -f " + mountpoint)
+        if rc != 0:
+                return (False, "saving the data to the drive failed: " + (err.strip() or "exit " + str(rc)))
+        if _btrfsIsReadOnly(mountpoint):
+                return (False, "the drive has become read-only")
+        counters, why = _btrfsErrorCounters(mountpoint)
+        if counters is None:
+                return (False, "the error counters could not be read: " + why)
+        if counters:
+                return (False, "the drive has logged errors: " + why)
+        return (True, "")
+
+#Unmount and mount again. This clears a forced read-only state and the Receiver's cached
+#copies of files. Returns an error message, or '' if the drive is back and writable.
+def _btrfsRemount(mountpoint):
+        rc, out, err = _remote_ssh("sudo -n umount " + mountpoint)
+        if rc != 0:
+                return "umount failed (exit " + str(rc) + "): " + (err.strip() or out.strip())
+        rc, out, err = _remote_ssh("sudo -n mount " + mountpoint)
+        if rc != 0:
+                return "mount failed (exit " + str(rc) + "): " + (err.strip() or out.strip())
+        rc, out, _ = _remote_ssh("mountpoint -q " + mountpoint + " && echo MOUNTED || echo UNMOUNTED")
+        if 'MOUNTED' not in out.split():
+                return "the drive is not mounted afterwards"
+        if _btrfsIsReadOnly(mountpoint):
+                return "the drive is still read-only"
+        return ''
+
+#Read and verify everything on the drive (scrub). Metadata is repaired from its second copy.
+#Returns (result, summary) where result is one of:
+#  clean | damaged | read_errors | failed
+def _btrfsScrub(mountpoint):
+        rc, out, err = _remote_ssh("sudo -n btrfs scrub start -B -R " + mountpoint, timeout=_checkTimeLeft())
+        if rc == 124:
+                _remote_ssh("sudo -n btrfs scrub cancel " + mountpoint)
+                return ('failed', "The full check did not finish within max_minutes and was stopped.")
+        if _is_sudo_permission_error(rc, err):
+                return ('failed', "We don't have permission to run a full check. See the README instructions for passwordless sudo.")
+        counts = dict((name, int(value)) for name, value in re.findall(r'^\s*(\w+):\s+(\d+)\s*$', out, re.MULTILINE))
+        if rc not in (0, 3) or 'uncorrectable_errors' not in counts:
+                return ('failed', "The full check could not be completed (exit " + str(rc) + "): " + (err.strip() or out.strip()))
+        gib = (counts.get('data_bytes_scrubbed', 0) + counts.get('tree_bytes_scrubbed', 0)) / 1024.0 ** 3
+        summary = ("Full check read " + format(gib, '.1f') + " GiB: " + str(counts.get('corrected_errors', 0)) + " errors repaired by btrfs, "
+                   + str(counts['uncorrectable_errors']) + " it could not repair.")
+        if counts.get('read_errors', 0):
+                return ('read_errors', summary + " The drive failed to read " + str(counts['read_errors']) + " times.")
+        if rc == 3 or counts['uncorrectable_errors']:
+                return ('damaged', summary)
+        return ('clean', summary)
+
+#Days since the last finished full check, or None if there wasn't one.
+def _btrfsDaysSinceScrub(mountpoint):
+        rc, out, err = _remote_ssh("sudo -n btrfs scrub status -R " + mountpoint)
+        started = re.search(r'^Scrub started:\s+(.+?)\s*$', out, re.MULTILINE)
+        if not started or not re.search(r'^Status:\s+finished\s*$', out, re.MULTILINE):
+                return None
+        try:
+                when = datetime.datetime.strptime(' '.join(started.group(1).split()), '%a %b %d %H:%M:%S %Y')
+        except ValueError:
+                return None
+        return (datetime.datetime.now() - when).total_seconds() / 86400
+
+#Find the files the Receiver can't read back, by reading all of them.
+#Returns (paths as they are on this Server, messages we could not turn into a path).
+def _btrfsDamagedFiles(mountpoint):
+        rc, out, err = _remote_ssh("find " + mountpoint + " -xdev -type f -print0 | LC_ALL=C xargs -0 -r cat -- 2>&1 >/dev/null", timeout=_checkTimeLeft())
+        if rc == 124:
+                return ([], ["Reading the files back did not finish within max_minutes."])
+        paths, unknown = [], []
+        for line in (out + '\n' + err).split('\n'):
+                line = line.strip()
+                if not line:
+                        continue
+                match = re.match(r'^cat: (.*): Input/output error$', line)
+                name = match.group(1) if match else ''
+                if name[:1] in ('"', "'"):
+                        #GNU tools quote unusual names the way a shell would. $'...' is not worth decoding.
+                        try:
+                                parts = shlex.split(name) if "$'" not in name else []
+                        except ValueError:
+                                parts = []
+                        name = parts[0] if len(parts) == 1 else ''
+                if name.startswith(mountpoint + '/'):
+                        paths.append(name[len(mountpoint):])
+                else:
+                        unknown.append(line)
+        return (sorted(set(paths)), unknown)
+
+#Is this path inside directories_to_backup? The list of damaged files comes from the
+#Receiver, so never let it ask for anything we don't back up anyway.
+def _isBackedUpPath(path):
+        if os.path.normpath(path) != path:
+                return False
+        real_parent = os.path.realpath(os.path.dirname(path))
+        for source in shlex.split(config.get('RSync','directories_to_backup')):
+                source = source.rstrip('/')
+                real_source = os.path.realpath(source)
+                if path.startswith(source + '/') and (real_parent + '/').startswith(real_source + '/'):
+                        return True
+        return False
+
+#Send these files again in full. The normal sync would skip them, because their size and
+#date still match. Files that no longer exist here are deleted from the backup.
+def _resendFiles(paths):
+        remote = config.get('RSync','backup_server_fqdn') + ':' + config.get('RSync','backup_server_remote_directory')
+        ssh_cmd = 'ssh -l ' + config.get('RSync','backup_server_username') + ' -p ' + config.get('RSync','backup_server_ssh_port') + ' ' + SSH_OPTS
+        cmd = ['rsync', '--archive', '--compress', '--ignore-times', '--whole-file', '--delete-missing-args',
+               '--exclude-from=' + script_dir + '/rsync_exclusions.txt', '--files-from=-', '--from0',
+               '--timeout=600', '-e', ssh_cmd, '/', remote]
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        out, err = p.communicate('\0'.join(paths).encode('utf-8', 'surrogateescape'))
+        return (p.returncode, err.decode('utf-8', 'replace'))
+
+#Check the whole drive and repair what we can: remount it if it went read-only, scrub it,
+#send damaged files again, then scrub once more to prove it is clean.
+#Returns [outcome, details, html] where outcome is one of: repaired | skipped_unsafe | failed
+def _runBtrfsRepair(mountpoint, details):
+        if _btrfsIsReadOnly(mountpoint):
+                problem = _btrfsRemount(mountpoint)
+                if problem:
+                        return _btrfsResult('failed', details + "\nThe drive is read-only and could not be remounted: " + problem + "\n"
+                                "If this keeps happening, reformat or replace the drive; the next run copies everything again.")
+                details = details + "\nThe drive was read-only. Unmounted it and mounted it again."
+
+        result, summary = _btrfsScrub(mountpoint)
+        details = details + "\n" + summary
+        if result == 'damaged':
+                #Remount first, so files are read from the drive and not from the Receiver's memory.
+                problem = _btrfsRemount(mountpoint)
+                if problem:
+                        return _btrfsResult('failed', details + "\nCould not remount the drive to look for damaged files: " + problem)
+                paths, unknown = _btrfsDamagedFiles(mountpoint)
+                wanted = [path for path in paths if _isBackedUpPath(path)]
+                unknown = unknown + ["Not in directories_to_backup: " + path for path in paths if path not in wanted]
+                if wanted:
+                        rc, err = _resendFiles(wanted)
+                        details = (details + "\nSending " + str(len(wanted)) + " damaged file(s) again"
+                                   + (":" if rc == 0 else " (rsync exit " + str(rc) + ": " + err.strip()[:500] + "):") + "\n"
+                                   + '\n'.join(wanted[:RSYNC_ERR_MAX_LINES]))
+                        if len(wanted) > RSYNC_ERR_MAX_LINES:
+                                details = details + "\n[... " + str(len(wanted) - RSYNC_ERR_MAX_LINES) + " more ...]"
+                if unknown:
+                        details = details + "\nCould not repair:\n" + '\n'.join(unknown[:RSYNC_ERR_MAX_LINES])
+                _remote_ssh("sync -f " + mountpoint)
+                result, summary = _btrfsScrub(mountpoint)
+                details = details + "\n" + summary
+                if result == 'damaged' and not _btrfsRemount(mountpoint):
+                        paths, unknown = _btrfsDamagedFiles(mountpoint)
+                        if paths:
+                                details = details + "\nStill damaged on the drive:\n" + '\n'.join(paths[:RSYNC_ERR_MAX_LINES])
+        if result == 'read_errors':
+                return _btrfsResult('skipped_unsafe', details + "\nThis points to failing hardware or a bad connection, which software can't repair. "
+                        "Check the drive, its cable and its power.")
+        if result != 'clean':
+                return _btrfsResult('failed', details + "\nThe backup drive needs manual attention. If the damage can't be repaired, "
+                        "reformat the drive; the next run copies everything again.")
+
+        rc, out, err = _remote_ssh("sudo -n btrfs device stats -z " + mountpoint)
+        if rc != 0:
+                return _btrfsResult('failed', details + "\nCould not reset the error counters: " + (err.strip() or out.strip()))
+        return _btrfsResult('repaired', details + "\nEverything on the drive has been verified. Error counters reset.")
+
+#Before the sync: is the drive writable and free of logged errors? If not, repair it first.
+def preflightBtrfsHealth(mountpoint):
+        counters, why = _btrfsErrorCounters(mountpoint)
+        if counters is None:
+                return _btrfsResult('failed', "Could not check the backup drive's health: " + why)
+        if counters:
+                return _runBtrfsRepair(mountpoint, "The backup drive has logged errors: " + why + ".")
+        if _btrfsIsReadOnly(mountpoint):
+                return _runBtrfsRepair(mountpoint, "The backup drive is read-only.")
+        return _btrfsResult('healthy', "The backup drive (btrfs) has no logged errors.")
+
+#After a failed sync. On btrfs, 'Input/output error' is also how damaged data shows up, so
+#it is worth a scrub, which tells the two apart.
+def repairBtrfsAfterFailedSync(failure_text):
+        if 'No space left on device' in failure_text:
+                return _btrfsResult('skipped_unsafe', "The backup drive is full. Manual attention required.")
+        mountpoint, device = _resolve_backup_drive()
+        if mountpoint is None:
+                return _btrfsResult('not_applicable', "The backup directory is not on a drive from the Receiver's /etc/fstab; taking no action.")
+        counters, why = _btrfsErrorCounters(mountpoint)
+        if not ('Input/output error' in failure_text or 'Read-only file system' in failure_text or counters):
+                return _btrfsResult('not_applicable', "The rsync failure does not look like a drive problem; taking no action.")
+        return _runBtrfsRepair(mountpoint, "The sync failed with errors from the backup drive.")
+
+#After a successful sync. Returns [outcome, details, html, resync]. outcome is healthy or one
+#of the _runBtrfsRepair outcomes. resync is True if the drive may have lost what we just sent.
+def postSyncBtrfsCheck():
+        mountpoint, device = _resolve_backup_drive()
+        if mountpoint is None:
+                return _btrfsResult('failed', "Could not find the backup drive in the Receiver's /etc/fstab.") + [False]
+        flushed, why = _btrfsFlushed(mountpoint)
+        if not flushed:
+                return _runBtrfsRepair(mountpoint, "Problem after the sync: " + why.rstrip('.') + ".") + [True]
+
+        interval = 7.0
+        if config.has_option('RSync', 'scrub_interval_days'):
+                interval = config.getfloat('RSync', 'scrub_interval_days')
+        if interval <= 0:
+                return _btrfsResult('healthy', "Everything was saved to the drive. Scheduled full checks are turned off.") + [False]
+        age = _btrfsDaysSinceScrub(mountpoint)
+        #Half a day of slack, so a nightly run that starts a little earlier isn't pushed to the next night.
+        if age is not None and age < interval - 0.5:
+                return _btrfsResult('healthy', "Everything was saved to the drive. Last full check: " + format(max(age, 0), '.1f') + " days ago.") + [False]
+        result, summary = _btrfsScrub(mountpoint)
+        if result == 'clean':
+                counters, why = _btrfsErrorCounters(mountpoint)
+                if counters == {}:
+                        return _btrfsResult('healthy', "Everything was saved to the drive. " + summary) + [False]
+        if result == 'failed':
+                return _btrfsResult('failed', summary) + [False]
+        return _runBtrfsRepair(mountpoint, "The scheduled full check found a problem. " + summary) + [False]
+#END BTRFS ---------------------------------
+
 #Generate and send the Email
 def sendEmail(overview, body, log_file_attachments):
 
@@ -856,7 +1182,16 @@ def sendEmail(overview, body, log_file_attachments):
         #Attach the log files
         for filename in log_file_attachments:
                 with open (filename, "rb") as attachment_file:
-                        msg.add_attachment(attachment_file.read(), maintype='text', subtype='plain', filename=os.path.basename(filename))
+                        attachment = attachment_file.read()
+                name = os.path.basename(filename)
+                if len(attachment) <= MAX_ATTACHMENT_BYTES:
+                        msg.add_attachment(attachment, maintype='text', subtype='plain', filename=name)
+                        continue
+                attachment = gzip.compress(attachment)
+                if len(attachment) <= MAX_ATTACHMENT_BYTES:
+                        msg.add_attachment(attachment, maintype='application', subtype='gzip', filename=name + '.gz')
+                else:
+                        msg.add_attachment(name + ' is too big to email. It is in the Nodealyzer folder on the Server.\n', filename=name + '-not-attached.txt')
 
         #Send it. The 'tls' and 'ssl' modes verify the mail server's certificate.
         host = config.get('ServerInfo','smtp_host')

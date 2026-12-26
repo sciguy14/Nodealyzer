@@ -57,6 +57,25 @@ case "$CMD" in
     exec sudo -n /usr/sbin/dumpe2fs -h "$DEV" 2>/dev/null ;;
   "sudo -n e2fsck -D -f -y $DEV")
     log "e2fsck -D -f -y $DEV"; exec sudo -n /usr/sbin/e2fsck -D -f -y "$DEV" ;;
+  # btrfs drives only:
+  "findmnt --fstab -n -o FSTYPE --target $DIR")
+    exec findmnt --fstab -n -o FSTYPE --target "$DIR" ;;
+  "sync -f $DIR")
+    exec sync -f "$DIR" ;;
+  "sudo -n btrfs device stats $DIR")
+    exec sudo -n /usr/bin/btrfs device stats "$DIR" ;;
+  "sudo -n btrfs device stats -z $DIR")
+    log "btrfs device stats -z $DIR"; exec sudo -n /usr/bin/btrfs device stats -z "$DIR" ;;
+  "sudo -n btrfs scrub start -B -R $DIR")
+    log "btrfs scrub start $DIR"; exec sudo -n /usr/bin/btrfs scrub start -B -R "$DIR" ;;
+  "sudo -n btrfs scrub status -R $DIR")
+    exec sudo -n /usr/bin/btrfs scrub status -R "$DIR" ;;
+  "sudo -n btrfs scrub cancel $DIR")
+    log "btrfs scrub cancel $DIR"; exec sudo -n /usr/bin/btrfs scrub cancel "$DIR" ;;
+  "find $DIR -xdev -type f -print0 | LC_ALL=C xargs -0 -r cat -- 2>&1 >/dev/null")
+    # Reads every file, but returns only the names of the ones that can't be read.
+    LC_ALL=C find "$DIR" -xdev -type f -print0 | LC_ALL=C xargs -0 -r cat -- 2>&1 >/dev/null
+    exit 0 ;;
   "sudo -n dmesg | grep -E 'I/O error.*dev $DISK' | tail -3")
     sudo -n /usr/bin/dmesg | grep -E "I/O error.*dev $DISK" | tail -3
     exit 0 ;;
