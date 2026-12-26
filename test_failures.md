@@ -8,7 +8,7 @@ read the email report.
 
 > ⚠️ **WARNING — these commands deliberately break the backup drive.**
 > They unmount it, force it read-only, and (in one test) **intentionally corrupt
-> ext4 metadata on the live backup partition**. Only run them against the
+> filesystem data on the live backup partition**. Only run them against the
 > **Receiver's backup drive**, never on a system/root partition. The backup
 > contents are expendable (Nodealyzer re-pushes them on the next run), but a
 > wrong device name here is destructive — **double-check the device and mount
@@ -31,10 +31,15 @@ Below, `<MOUNT_POINT>` is the TARGET and `<DEVICE>` is the SOURCE (e.g.
 
 * The backup drive is an `/etc/fstab`-managed mount on the Receiver (with
   `nofail`), per the README.
-* Passwordless sudo for `umount`/`mount`/`e2fsck` is configured on the Receiver
+* Passwordless sudo for the recovery commands is configured on the Receiver
   (per the README) — except where a test specifically removes it.
 * Run Nodealyzer on the Server the normal way, e.g.
   `/home/USER/Nodealyzer/Nodealyzer.py`.
+
+---
+
+Tests 1 to 6 describe ext4. Tests 1, 2, 3 and 5 also work on btrfs, with the
+differences listed under [btrfs](#btrfs).
 
 ---
 
@@ -202,3 +207,43 @@ These confirm the auto-recovery does **not** act when it shouldn't:
 
 These are best verified by code review of `repairRemoteBackupDrive()` plus
 observing a normal successful run (which reports **Backup Drive Repair = N/A**).
+
+---
+
+## btrfs
+
+* **Test 1 (read-only):** the drive is repaired *before* the sync, and the repair is
+  `umount → mount → scrub` instead of `e2fsck`.
+* **Test 5 (no sudo):** the run is reported as failed, because the drive's health can't be checked.
+
+### Test 7 — Damaged file contents
+
+Flips a few bytes inside one backed-up file, the way a worn-out drive would. The file's
+size and date don't change, so a normal sync would never notice.
+
+**Inject (Receiver):** save this as `damage.sh`, then run
+`sudo bash damage.sh <DEVICE> <MOUNT_POINT> <FILE>`. Pick a file of at least 100 KB.
+```sh
+set -e
+DEVICE=$1; MOUNT_POINT=$2; FILE=$3
+sync -f "$FILE"
+LOGICAL=$(( $(filefrag -v -b4096 "$FILE" | awk '$1=="0:"{print $4+0}') * 4096 ))
+PHYSICAL=$(btrfs-map-logical -l $LOGICAL "$DEVICE" | awk '/^mirror 1 /{print $6}')
+[ "$LOGICAL" -gt 0 ] && [ "$PHYSICAL" -gt 0 ]
+umount "$MOUNT_POINT"
+printf 'DAMAGED!' | dd of="$DEVICE" bs=1 seek=$((PHYSICAL + 100)) conv=notrunc,fsync
+mount "$MOUNT_POINT"
+cat "$FILE" > /dev/null || echo "The file is now damaged."
+```
+
+**Run:** trigger Nodealyzer on the Server.
+
+**Expect:** reading the file raised the drive's error counter, so the drive is repaired before
+the sync. The report names the damaged file and says it was sent again. Email shows **Remote Data
+Backup = Pass\***, **Backup Drive Check = Pass** and **Backup Drive Repair = Repaired**. Compare
+the file with the original to confirm (`sha256sum`).
+
+To test the scheduled check instead, leave out the `cat` line and set `scrub_interval_days : 0.4`
+in `config.ini` for one run. The damage is then found after the sync.
+
+**Undo:** nothing, the file was replaced.

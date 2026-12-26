@@ -2,4 +2,10 @@
 # /dev/sdX1 with the values from /etc/nodealyzer-gate.conf, then check it:
 #   sudo visudo -cf /etc/sudoers.d/nodealyzer-recovery   (root:root 440)
 # Only these exact command lines are allowed, nothing else.
+# Keep the line for your backup drive's filesystem and delete the other one.
+
+# btrfs:
+nodealyzer ALL=(root) NOPASSWD: /usr/bin/mount BACKUP_DIR, /usr/bin/umount BACKUP_DIR, /usr/bin/btrfs device stats BACKUP_DIR, /usr/bin/btrfs device stats -z BACKUP_DIR, /usr/bin/btrfs scrub start -B -R BACKUP_DIR, /usr/bin/btrfs scrub status -R BACKUP_DIR, /usr/bin/btrfs scrub cancel BACKUP_DIR
+
+# ext4:
 nodealyzer ALL=(root) NOPASSWD: /usr/bin/mount BACKUP_DIR, /usr/bin/umount BACKUP_DIR, /usr/sbin/e2fsck -D -f -y /dev/sdX1, /usr/sbin/dumpe2fs -h /dev/sdX1, /usr/bin/dmesg ""

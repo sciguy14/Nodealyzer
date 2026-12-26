@@ -52,6 +52,8 @@ the user that will run Nodealyzer:
 	ssh-copy-id -p PORT USER@RECEIVER
 	ssh -p PORT USER@RECEIVER       # check the fingerprint, then accept it
 
+Next, [format the backup drive](#formatting-the-backup-drive-btrfs-recommended). btrfs is recommended.
+
 Then set up the [locked-down receiver account](#locked-down-receiver-account-recommended), so that key can
 do nothing except back up.
 
@@ -73,9 +75,60 @@ Your `config.ini` works unchanged, and `pyzmail` is no longer needed. Three thin
 * New dumps and logs can only be read by the user that runs Nodealyzer. Fix the old ones once with `chmod -R go-rwx SQL_Backups`.
 
 
+Formatting the Backup Drive (btrfs Recommended)
+-----------------------------------------------
+Nodealyzer works with any Linux filesystem on the Receiver, and can check and repair btrfs and ext4.
+**Use btrfs for a new backup drive.** It keeps a checksum of every block, so damaged files are found and
+sent again. ext4 has no checksums for file contents, so a damaged backup can look fine until you need it.
+
+No filesystem can fix a failing drive or a bad cable, and on a single drive btrfs can only find damaged
+files, not repair them. Nodealyzer replaces them with the originals from the Server.
+
+To set up a drive, on the Receiver (**this erases the drive**, so check the device name with `lsblk` first):
+
+	sudo apt-get install btrfs-progs
+	sudo wipefs -a /dev/sdX                                  # sdX: the backup drive
+	echo 'type=83' | sudo sfdisk /dev/sdX                    # one partition, using the whole drive
+	sudo mkfs.btrfs -d single -m dup /dev/sdX1
+	sudo mkdir -p BACKUP_DIR
+	echo '/dev/sdX1  BACKUP_DIR  btrfs  nofail,noatime  0  0' | sudo tee -a /etc/fstab
+	sudo systemctl daemon-reload
+	sudo mount BACKUP_DIR
+	sudo chown USER:USER BACKUP_DIR                          # the user Nodealyzer logs in as
+
+`-m dup` stores two copies of the filesystem's own data, which lets btrfs repair that part by itself.
+
+To switch an existing ext4 drive, turn off the backup in cron, unmount the drive, remove its old line from
+`/etc/fstab`, and follow the same steps. Then update the gate and sudo rules in `receiver/` if you use them.
+The next run copies everything again, so make sure you don't need anything that is only on the old drive.
+
+
 Backup Drive Auto-Recovery (on the Receiver)
 --------------------------------------------
-Nodealyzer can automatically recover the Receiver's backup drive from a few
+Nodealyzer reads the filesystem type from the Receiver's `/etc/fstab` and picks the matching checks.
+Both are controlled by the optional `autofix_filesystem` key in the `[RSync]` section of `config.ini`
+(defaults to `true` if omitted; set to `false` to turn off the checks and the repairs).
+
+### btrfs
+
+* **Before the sync**, it reads the drive's error counters. If any are set, or the drive went read-only, it
+  repairs the drive first.
+* **After the sync**, it makes the Receiver save everything to the drive and checks the counters again. rsync
+  reports success once the data is in the Receiver's memory, so without this a drive that drops out can lose
+  a backup that looked fine.
+* **Every 7 days**, it reads and verifies the whole drive (a "scrub"). Change this with `scrub_interval_days`
+  in `config.ini`; `0` turns it off. The scrub has to fit inside `max_minutes` together with the sync.
+
+A repair remounts the drive if it is read-only, scrubs it, sends any damaged files again, and scrubs once
+more to prove the drive is clean. Only then are the error counters reset and the report says "Repaired".
+
+If the drive can't be read, or damage remains, the run is reported as failed and the email says what is
+wrong. Nodealyzer never runs `btrfs check --repair`, because its authors warn that it can make things worse.
+The fix in that case is to reformat or replace the drive, and the next run copies everything again.
+
+### ext4
+
+Nodealyzer can automatically recover an ext4 drive from a few
 recoverable filesystem faults — most notably the ext4 directory-checksum
 corruption that surfaces as a flood of `rsync: ... Bad message (74)` errors
 (`EXT4-fs error ... No space for directory leaf checksum. Please run e2fsck -D`),
@@ -106,23 +159,22 @@ hardware failure (`Input/output error`) or a full disk (`No space left on
 device`) — those are reported for manual attention only. It also only ever acts
 on a mount point that is declared in the Receiver's `/etc/fstab`.
 
-This feature is controlled by the optional `autofix_filesystem` key in the
-`[RSync]` section of `config.ini` (defaults to `true` if omitted; set to `false`
-to disable).
+### Requirements
 
 **Requirement 1 — mount the backup drive via `/etc/fstab`.** The backup drive
 must be an fstab-managed mount on the Receiver (Nodealyzer reads fstab to find
 the device, and refuses to touch anything fstab doesn't declare). Use the
 `nofail` option so a missing drive doesn't block boot. Example:
 
-	/dev/sda1  /home/USER/BackupDrive  ext4  nofail,defaults  0  0
+	/dev/sda1  /home/USER/BackupDrive  btrfs  nofail,noatime  0  0
 
 **Requirement 2 — passwordless sudo for the recovery commands on the Receiver.**
 The SSH user runs the recovery commands via `sudo -n`, so it needs NOPASSWD sudo
 for *exactly* those commands (nothing more). First confirm the real binary paths
 on the Receiver (they vary by distro):
 
-	command -v umount mount e2fsck dumpe2fs dmesg
+	command -v umount mount btrfs                    # btrfs
+	command -v umount mount e2fsck dumpe2fs dmesg    # ext4
 
 Then create a restricted sudoers drop-in (replace `USER` and the paths to match
 the `command -v` output above):
@@ -131,19 +183,22 @@ the `command -v` output above):
 
 with contents like:
 
+	# btrfs
+	USER ALL=(root) NOPASSWD: /usr/bin/umount, /usr/bin/mount, /usr/bin/btrfs device stats *, /usr/bin/btrfs scrub *
+	# ext4
 	USER ALL=(root) NOPASSWD: /usr/bin/umount, /usr/bin/mount, /usr/sbin/e2fsck, /usr/sbin/dumpe2fs, /usr/bin/dmesg
 
 If you use the locked-down receiver account (below), use
 `receiver/sudoers-nodealyzer-recovery.sample` instead. It allows those commands only with
 the exact arguments Nodealyzer uses.
 
-(`dumpe2fs` is for the pre-flight health check. `dmesg` lets Nodealyzer refuse to
+(On ext4, `dumpe2fs` is for the pre-flight health check. `dmesg` lets Nodealyzer refuse to
 auto-repair when the kernel has logged I/O errors for the disk, which points to
 failing hardware.)
 
-If passwordless sudo is not configured, Nodealyzer still runs normally and the
-backup proceeds; the email report just notes that it lacked the permissions to
-auto-recover and points back to these instructions.
+If passwordless sudo is not configured, the backup still runs. On ext4, the email report
+notes that it lacked the permissions to auto-recover and points back to these instructions.
+On btrfs, the run is reported as failed, because the drive's health could not be checked.
 
 See `test_failures.md` for how to safely validate each recovery path.
 
