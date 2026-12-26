@@ -37,6 +37,10 @@ SSH_OPTS = ('-o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 
 #Max rsync error lines included in the emailed report (the rest are counted, not shown).
 RSYNC_ERR_MAX_LINES = 40
 
+#Attachments above this size are compressed, and left out if they are still too big. After a
+#first full backup rsync.log can be tens of MB, and mail servers refuse messages that large.
+MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024
+
 #Main program execution
 def main():
 
@@ -707,7 +711,8 @@ def ensureRemoteDriveMounted():
                        "Follow the README instructions for enabling passwordless sudo for disk-recovery commands "
                        "on the receiving machine.")
         else:
-                why = "The mount command failed: " + (err.strip() or out.strip() or "unknown error") + "."
+                #With 'nofail' in fstab, mount says nothing when the drive is missing.
+                why = "The mount command failed: " + (err.strip() or out.strip() or "the Receiver can't find the drive") + "."
         details = details + why
         html = html + ("<b>&#9888; BACKUP SKIPPED</b> &mdash; the backup drive was NOT mounted on the Receiver "
                 "and could not be remounted automatically. The sync was deliberately skipped to avoid writing "
@@ -1177,7 +1182,16 @@ def sendEmail(overview, body, log_file_attachments):
         #Attach the log files
         for filename in log_file_attachments:
                 with open (filename, "rb") as attachment_file:
-                        msg.add_attachment(attachment_file.read(), maintype='text', subtype='plain', filename=os.path.basename(filename))
+                        attachment = attachment_file.read()
+                name = os.path.basename(filename)
+                if len(attachment) <= MAX_ATTACHMENT_BYTES:
+                        msg.add_attachment(attachment, maintype='text', subtype='plain', filename=name)
+                        continue
+                attachment = gzip.compress(attachment)
+                if len(attachment) <= MAX_ATTACHMENT_BYTES:
+                        msg.add_attachment(attachment, maintype='application', subtype='gzip', filename=name + '.gz')
+                else:
+                        msg.add_attachment(name + ' is too big to email. It is in the Nodealyzer folder on the Server.\n', filename=name + '-not-attached.txt')
 
         #Send it. The 'tls' and 'ssl' modes verify the mail server's certificate.
         host = config.get('ServerInfo','smtp_host')
