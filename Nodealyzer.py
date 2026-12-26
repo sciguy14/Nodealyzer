@@ -1,4 +1,4 @@
-#!/usr/bin/python
+#!/usr/bin/python3
 
 # Nodealyzer Server Assistant by Jeremy Blum
 # Copyright 2014 Jeremy Blum, Blum Idea Labs, LLC.
@@ -7,14 +7,24 @@
 # License: GPL v3 (http://www.gnu.org/licenses/gpl.html)
 
 #Import needed libraries
-import ConfigParser, pyzmail, base64, datetime, time, os, re, pprint, subprocess, gzip, sys, shutil, glob, tempfile, urllib2, signal
+import base64, configparser, datetime, glob, gzip, io, os, re, shutil, signal, smtplib, ssl, subprocess, sys, tempfile, time, urllib.request
+from email.message import EmailMessage
+from email.utils import formataddr, make_msgid
+from html import unescape
+
+#Cron often runs without a UTF-8 locale. Never let an odd filename crash the output.
+sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace', line_buffering=True)
+
+#Database dumps and logs are private: only this user may read the files we create.
+os.umask(0o077)
 
 #Know Script Directory so we can make absolute references
 script_dir = os.path.dirname(os.path.realpath(__file__))
 
 #Read configuration file
-config = ConfigParser.ConfigParser()
-config.read(script_dir + "/config.ini")
+#(These options read existing files the way Python 2 did, so passwords may contain a '%'.)
+config = configparser.ConfigParser(interpolation=None, strict=False, inline_comment_prefixes=(';',))
+config.read(script_dir + "/config.ini", encoding='utf-8')
 
 #SSH options for every connection to the Receiver: never prompt (cron has no TTY),
 #never trust an unknown host key, and detect a dead link instead of hanging forever.
@@ -27,7 +37,7 @@ RSYNC_ERR_MAX_LINES = 40
 #Main program execution
 def main():
 
-        print "\nNodealyzer is taking care of business! Stand by, this shouldn't take long...\n"
+        print("\nNodealyzer is taking care of business! Stand by, this shouldn't take long...\n")
 
         #Dead-man's switch: tell the monitor a run has started (no-op if not configured).
         pingHealthcheck('/start')
@@ -67,33 +77,33 @@ def main():
         sys.stdout.write("Backing up MySQL Databases...")
         [success, details, html] = backupDatabases()
         if success:
-                print "Success!"
+                print("Success!")
                 email_body = email_body + "<p>The following MySQL databases were backed up successfully:</p>\n"
                 status_reports = status_reports + "\t<tr align='right'><td>Database Backups:</td>" + PASS_STYLED + "</tr>\n"
         else:
-                print "Failures Occurred!"
+                print("Failures Occurred!")
                 email_body = email_body + "<p>Errors occured while backing up MySQL databases:</p>\n"
                 status_reports = status_reports + "\t<tr align='right'><td>Database Backups:</td>" + FAIL_STYLED + "</tr>\n"
                 all_good = False
-        print details
+        print(details)
         email_body = email_body + html
-        print ""
+        print("")
 
         #Adds backups to the long-term archival folder if due for it
         sys.stdout.write("Checking and Updating Backup Archives...")
         [success, details, html] = updateArchives(int(config.get('MySQL','archival_frequency')))
         if success:
-                print "Success!"
+                print("Success!")
                 email_body = email_body + "<p>Long-term archives were successfully created if due:</p>\n"
                 status_reports = status_reports + "\t<tr align='right'><td>Database Archivals:</td>" + PASS_STYLED + "</tr>\n"
         else:
-                print "Failures Occurred!"
+                print("Failures Occurred!")
                 email_body = email_body + "<p>Errors occured while checking or creating long-term archives:</p>\n"
                 status_reports = status_reports + "\t<tr align='right'><td>Database Archivals:</td>" + FAIL_STYLED + "</tr>\n"
                 all_good = False
-        print details
+        print(details)
         email_body = email_body + html
-        print ""
+        print("")
 
         #Delete Old Daily Backups
         num_daily_backups = int(config.get('MySQL','num_daily_backups'))
@@ -101,22 +111,22 @@ def main():
                 sys.stdout.write("Trimming Daily Backups to the " + str(num_daily_backups) + " most recent...")
                 [success, details, html] = deleteBackups('daily', num_daily_backups)
                 if success:
-                        print "Success!"
+                        print("Success!")
                         email_body = email_body + "<p>Daily backups older than " + str(num_daily_backups) + " days deleted if needed:</p>\n"
                         status_reports = status_reports + "\t<tr align='right'><td>Daily Backup Cleaning:</td>" + PASS_STYLED + "</tr>\n"
                 else:
-                        print "Failures Occurred!"
+                        print("Failures Occurred!")
                         email_body = email_body + "<p>Errors occured while trying to delete daily backups:</p>\n"
                         status_reports = status_reports + "\t<tr align='right'><td>Daily Backup Cleaning:</td>" + FAIL_STYLED + "</tr>\n"
                         all_good = False
-                print details
+                print(details)
                 email_body = email_body + html
         else:
                 sys.stdout.write("Daily Backups Configured to not Expire...")
-                print "Moving On."
+                print("Moving On.")
                 email_body = email_body + "<p>Daily backups have not been configured to expire.</p>\n"
                 status_reports = status_reports + "\t<tr align='right'><td>Daily Backup Cleaning:</td>" + NA_STYLED + "</tr>\n"
-        print ""
+        print("")
 
         #Delete Old Archives
         num_archives = int(config.get('MySQL','num_archives'))
@@ -124,22 +134,22 @@ def main():
                 sys.stdout.write("Trimming Archives to the " + str(num_archives) + " most recent...")
                 [success, details, html] = deleteBackups('archive', num_archives)
                 if success:
-                        print "Success!"
+                        print("Success!")
                         email_body = email_body + "<p>Old archives deleted. "+ str(num_archives) + " kept:</p>\n"
                         status_reports = status_reports + "\t<tr align='right'><td>Archive Cleaning:</td>" + PASS_STYLED + "</tr>\n"
                 else:
-                        print "Failures Occurred!"
+                        print("Failures Occurred!")
                         email_body = email_body + "<p>Errors occured while trying to delete archives:</p>\n"
                         status_reports = status_reports + "\t<tr align='right'><td>Archive Cleaning:</td>" + FAIL_STYLED + "</tr>\n"
                         all_good = False
-                print details
+                print(details)
                 email_body = email_body + html
         else:
                 sys.stdout.write("Archives Configured to not Expire...")
-                print "Moving On."
+                print("Moving On.")
                 email_body = email_body + "<p>Archives have not been configured to expire.</p>\n"
                 status_reports = status_reports + "\t<tr align='right'><td>Archive Cleaning:</td>" + NA_STYLED + "</tr>\n"
-        print ""
+        print("")
 
         #END DATABASES -----------------------------
 
@@ -153,15 +163,15 @@ def main():
         sys.stdout.write("Checking that the backup drive is mounted on the Receiver...")
         [mount_outcome, mount_details, mount_html] = ensureRemoteDriveMounted()
         if mount_outcome == 'ok':
-                print "Mounted."
+                print("Mounted.")
                 status_reports = status_reports + "\t<tr align='right'><td>Backup Drive Mounted:</td>" + PASS_STYLED + "</tr>\n"
         elif mount_outcome == 'remounted':
-                print "Was unmounted; remounted before backup."
+                print("Was unmounted; remounted before backup.")
                 status_reports = status_reports + "\t<tr align='right'><td>Backup Drive Mounted:</td>" + REMOUNT_STYLED + "</tr>\n"
         else:  #blocked
-                print "NOT MOUNTED and could not remount - skipping backup!"
+                print("NOT MOUNTED and could not remount - skipping backup!")
                 status_reports = status_reports + "\t<tr align='right'><td>Backup Drive Mounted:</td>" + FAIL_STYLED + "</tr>\n"
-        print mount_details
+        print(mount_details)
         email_body = email_body + mount_html
 
         if mount_outcome == 'blocked':
@@ -181,8 +191,8 @@ def main():
                 #directories un-backed-up, so fix first rather than after the fact.
                 sys.stdout.write("Checking the backup drive's filesystem health on the Receiver...")
                 [repair_outcome, preflight_details, repair_html] = preflightRemoteDriveHealth()
-                print repair_outcome
-                print preflight_details
+                print(repair_outcome)
+                print(preflight_details)
                 if repair_outcome == 'healthy':
                         repair_outcome = 'not_needed'
                         repair_html = ""
@@ -192,13 +202,13 @@ def main():
                 skip_sync = False
                 if repair_outcome not in ('not_needed', 'not_applicable', 'repaired'):
                         [mount_outcome, mount_details, mount_html] = ensureRemoteDriveMounted()
-                        print mount_details
+                        print(mount_details)
                         if mount_outcome == 'blocked':
                                 skip_sync = True
 
                 #Let's Syncronize!
                 if skip_sync:
-                        print "Backup drive not mounted after a failed repair - skipping the sync!"
+                        print("Backup drive not mounted after a failed repair - skipping the sync!")
                         success = False
                         details = mount_details
                         html = "<p><b>&#9888; BACKUP SKIPPED</b> &mdash; the drive repair failed and the drive is not mounted. " + mount_html
@@ -212,15 +222,15 @@ def main():
                 if not success and repair_outcome in ('not_needed', 'not_applicable'):
                         sys.stdout.write("rsync reported errors; checking for an auto-repairable drive fault...")
                         [repair_outcome, repair_details, repair_html] = repairRemoteBackupDrive(details)
-                        print repair_outcome
-                        print repair_details
+                        print(repair_outcome)
+                        print(repair_details)
                         if repair_outcome == 'repaired':
                                 #Drive is repaired; re-run the sync once.
                                 sys.stdout.write("Drive auto-repaired; retrying Remote Sync...")
                                 [success, details, html] = rsync()
 
                 if success:
-                        print "Success!"
+                        print("Success!")
                         if repair_outcome == 'repaired':
                                 email_body = email_body + "<p>Files were backed up to " + config.get('RSync','backup_server_fqdn') + " (after an automatic drive repair). "
                                 status_reports = status_reports + "\t<tr align='right'><td>Remote Data Backup:</td>" + PASS_STAR_STYLED + "</tr>\n"
@@ -228,7 +238,7 @@ def main():
                                 email_body = email_body + "<p>Files were backed up to " + config.get('RSync','backup_server_fqdn') + "! "
                                 status_reports = status_reports + "\t<tr align='right'><td>Remote Data Backup:</td>" + PASS_STYLED + "</tr>\n"
                 else:
-                        print "Failures Occurred!"
+                        print("Failures Occurred!")
                         email_body = email_body + "<p>Errors occured while backing up to " + config.get('RSync','backup_server_fqdn') + ". "
                         status_reports = status_reports + "\t<tr align='right'><td>Remote Data Backup:</td>" + FAIL_STYLED + "</tr>\n"
                         all_good = False
@@ -237,7 +247,7 @@ def main():
                         log_file_attachments.append(script_dir + '/rsync.log')
                 else:
                         email_body = email_body + "A log file could not be generated.</p>\n"
-                print details
+                print(details)
                 email_body = email_body + html
 
                 #Report on any backup-drive auto-repair that took place.
@@ -249,7 +259,7 @@ def main():
                         status_reports = status_reports + "\t<tr align='right'><td>Backup Drive Repair:</td>" + FAIL_STYLED + "</tr>\n"
                 if repair_html:
                         email_body = email_body + "<h3 style='margin:5px;'>Backup Drive Repair</h3>\n" + repair_html
-        print ""
+        print("")
         #END RSYNC ---------------------------------
 
         #LOG FILE ANALYSIS -------------------------
@@ -260,17 +270,17 @@ def main():
         sys.stdout.write("Querying Apache Logs...")
         [success, details, html] = logParse()
         if success:
-                print "Success!"
+                print("Success!")
                 email_body = email_body + "<p>The following MySQL databases were backed up successfully:</p>\n"
                 status_reports = status_reports + "\t<tr align='right'><td>Database Backups:</td>" + PASS_STYLED + "</tr>\n"
         else:
-                print "Failures Occurred!"
+                print("Failures Occurred!")
                 email_body = email_body + "<p>Errors occured while backing up MySQL databases:</p>\n"
                 status_reports = status_reports + "\t<tr align='right'><td>Database Backups:</td>" + FAIL_STYLED + "</tr>\n"
                 all_good = False
-        print details
+        print(details)
         email_body = email_body + html
-        print ""
+        print("")
         '''
         #END LOG FILE ANALYSIS ---------------------
         
@@ -279,7 +289,7 @@ def main():
         sys.stdout.write("Sending Email report...")
         #TODO: More generic file attach for logs
         email_result = sendEmail(status_reports, email_body, log_file_attachments)
-        print email_result
+        print(email_result)
 
         #Dead-man's switch: report success only if the backup was clean AND the email
         #went out. Anything else pings /fail so the monitor alerts immediately.
@@ -288,8 +298,8 @@ def main():
         else:
                 pingHealthcheck('/fail', "all_good=" + str(all_good) + " email=" + str(email_result))
 
-        print ""
-        print "All Done!"
+        print("")
+        print("All Done!")
 
 #Backup the databases
 def backupDatabases():
@@ -301,7 +311,7 @@ def backupDatabases():
         details = ""
         html = "<ul>\n"
         #Iterate through the configured databases
-        for db in xrange(int(config.get('MySQL', 'num_databases'))):
+        for db in range(int(config.get('MySQL', 'num_databases'))):
                 #Setup database and backup variables
                 description = config.get('DB' + str(db+1), 'description')
                 name = config.get('DB' + str(db+1), 'name')
@@ -322,11 +332,12 @@ def backupDatabases():
                 else:
                         #Execute Database dump and gzip
                         filename = name + "_" + suffix + ".sql.gz"
-                        cmd = ['mysqldump', '--add-drop-table', '-h', host, '--user', username, '--password='+password, name]
-                        p1 = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                        #The password goes in the environment, because any local user can read the command line.
+                        cmd = ['mysqldump', '--add-drop-table', '-h', host, '--user', username, name]
+                        p1 = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(os.environ, MYSQL_PWD=password))
                         dump_output, err = p1.communicate()
-                        if p1.returncode is not 0:
-                                details = details + err
+                        if p1.returncode != 0:
+                                details = details + err.decode('utf-8', 'replace')
                                 all_success = False
                         else:
                                 try:
@@ -455,7 +466,7 @@ def deleteBackups(backup_type, num_to_maintain):
                                         else:
                                                 #List out the files so we can find expired ones
                                                 backups = sorted(os.listdir(cleaning_dir))
-                                                backups = filter(os.path.isfile, [os.path.join(cleaning_dir, backup) for backup in backups])
+                                                backups = list(filter(os.path.isfile, [os.path.join(cleaning_dir, backup) for backup in backups]))
                                                 if not backups:
                                                         details = details + "No backups found for cleaning in SQL_Backups/" + name + suffix + ".\n"
                                                         html = html + "\t<li>No backups found for cleaning in SQL_Backups/" + name + suffix + ".</li>\n"
@@ -523,8 +534,8 @@ def rsync():
         save_output = False
         stats = ""
         while True:
-                nextline = p1.stdout.readline()
-                if nextline == '' and p1.poll() != None:
+                nextline = p1.stdout.readline().decode('utf-8', 'replace')
+                if nextline == '' and p1.poll() is not None:
                         break
                 #Once we get to the stats, we want to save those for the email
                 if "Number of files: " in nextline or save_output == True:
@@ -535,7 +546,7 @@ def rsync():
                         sys.stdout.flush()
         p1.wait()
         err_file.seek(0)
-        err = err_file.read()
+        err = err_file.read().decode('utf-8', 'replace')
         err_file.close()
         if p1.returncode != 0:
                 #Keep the report readable: a corrupted drive can produce thousands of lines.
@@ -572,7 +583,7 @@ def _remote_ssh(command):
         cmd = ['ssh', '-l', b_user, '-p', str(b_port)] + SSH_OPTS.split() + [b_fqdn, command]
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         out, err = p.communicate()
-        return (p.returncode, out, err)
+        return (p.returncode, out.decode('utf-8', 'replace'), err.decode('utf-8', 'replace'))
 
 #Whether the filesystem auto-recovery feature is enabled (defaults ON if the
 #config key is absent, so existing config.ini files keep working unchanged).
@@ -814,8 +825,10 @@ def sendEmail(overview, body, log_file_attachments):
         datetime_string = datetime.datetime.now().strftime('%A, %B %d, %Y | %H:%M%p %Z')
         
         #Create Email Template
-        text_content=u'Daily Nodealyzer Report Content'
-        with open (script_dir + "/email_template_inlined.html", "r") as template:
+        #The plain-text part is what some mail apps show as the inbox preview: the date and the Pass/Fail lines.
+        summary = unescape(re.sub('<[^>]+>', ' ', overview))
+        text_content = datetime_string + '\n' + '\n'.join(' '.join(line.split()) for line in summary.splitlines())
+        with open (script_dir + "/email_template_inlined.html", "r", encoding="utf-8") as template:
                 html_content=template.read().replace('\n', '')
         
         #Fill in Template Information
@@ -827,36 +840,46 @@ def sendEmail(overview, body, log_file_attachments):
         html_content = html_content.replace('[BODY]', body)
         html_content = html_content.replace('[FOOTER]', 'Generated by <a href="https://www.github.com/sciguy14/Nodealyzer" title="Nodealyzer on GitHub">Nodealyzer</a>')
 
-        #Generate Log File attachment list
-        attachment_list = []
+        #Build the message
+        mail_from = config.get('ServerInfo','server_email')
+        rcpt_to = config.get('OwnerInfo','owner_email')
+        msg = EmailMessage()
+        msg['Subject'] = 'Daily Nodealyzer Report'
+        msg['From'] = formataddr((config.get('ServerInfo','friendly_server_name'), mail_from))
+        msg['To'] = formataddr((config.get('OwnerInfo','owner_name'), rcpt_to))
+        msg['Date'] = datetime.datetime.now(datetime.timezone.utc)
+        msg['Message-ID'] = make_msgid(domain=mail_from.split('@')[-1])
+        msg.set_content(text_content)
+        msg.add_alternative(html_content, subtype='html', cte='quoted-printable')  #the template is one very long line
+        msg.get_payload()[1].add_related(logo, maintype='image', subtype='gif', cid='<logo>')
+
+        #Attach the log files
         for filename in log_file_attachments:
-                with open (filename, "r") as attachment_file:
-                        attachment_text=attachment_file.read()
-                attachment_list.append([attachment_text, 'text', 'plain', filename, 'us-ascii'])
-        
-        payload, mail_from, rcpt_to, msg_id=pyzmail.compose_mail(\
-        (config.get('ServerInfo','friendly_server_name'), config.get('ServerInfo','server_email')), \
-        [(config.get('OwnerInfo','owner_name'), config.get('OwnerInfo','owner_email')),], \
-        u'Daily Nodealyzer Report', \
-        'iso-8859-1', \
-        (text_content, 'iso-8859-1'), \
-        (html_content, 'iso-8859-1'), \
-        embeddeds=[(logo, 'image', 'gif', 'logo', None)], \
-        attachments=attachment_list )
+                with open (filename, "rb") as attachment_file:
+                        msg.add_attachment(attachment_file.read(), maintype='text', subtype='plain', filename=os.path.basename(filename))
 
-        ret=pyzmail.send_mail(payload, mail_from, rcpt_to, config.get('ServerInfo','smtp_host'), \
-        smtp_port=config.get('ServerInfo','smtp_port'), smtp_mode=config.get('ServerInfo','smtp_mode'), \
-        smtp_login=config.get('ServerInfo','smtp_login'), smtp_password=config.get('ServerInfo','smtp_password'))
-
-        if isinstance(ret, dict):
-                if ret:
-                        return 'Failed recipients:', ', '.join(ret.keys())
+        #Send it. The 'tls' and 'ssl' modes verify the mail server's certificate.
+        host = config.get('ServerInfo','smtp_host')
+        port = config.getint('ServerInfo','smtp_port')
+        mode = config.get('ServerInfo','smtp_mode')
+        login = config.get('ServerInfo','smtp_login')
+        password = config.get('ServerInfo','smtp_password')
+        try:
+                if mode == 'ssl':
+                        smtp = smtplib.SMTP_SSL(host, port, timeout=60, context=ssl.create_default_context())
                 else:
-                        return 'Success!'
-        else:
-                return 'Error:', ret
-        
-        
+                        smtp = smtplib.SMTP(host, port, timeout=60)
+                with smtp:
+                        if mode == 'tls':
+                                smtp.starttls(context=ssl.create_default_context())
+                        if login and password:
+                                smtp.login(login, password)
+                        smtp.send_message(msg, mail_from, [rcpt_to])
+        except (smtplib.SMTPException, OSError) as e:
+                return 'Error: ' + str(e)
+        return 'Success!'
+
+
 #Dead-man's switch ping (healthchecks.io-style). suffix is '' for success,
 #'/start' at the beginning of a run, or '/fail' for a failed run. If no success
 #ping arrives on schedule, the monitoring service alerts the owner, which catches
@@ -869,9 +892,9 @@ def pingHealthcheck(suffix, message=''):
         if not url:
                 return
         try:
-                urllib2.urlopen(url + suffix, data=(message[:10000] if message else None), timeout=15).read()
+                urllib.request.urlopen(url + suffix, data=(message[:10000].encode('utf-8', 'replace') if message else None), timeout=15).read()
         except Exception as e:
-                print "Healthcheck ping" + (suffix or '') + " failed: " + str(e)
+                print("Healthcheck ping" + (suffix or '') + " failed: " + str(e))
 
 #cron's 'timeout' stops us with SIGTERM. Turn that into an exception, so the handler
 #below can ping /fail instead of the script disappearing silently.
@@ -887,6 +910,6 @@ if __name__ == '__main__':
         except Exception:
                 import traceback
                 tb = traceback.format_exc()
-                print tb
+                print(tb)
                 pingHealthcheck('/fail', tb)
                 raise
